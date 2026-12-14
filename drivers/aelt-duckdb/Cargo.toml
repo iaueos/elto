@@ -1,0 +1,12 @@
+[package]
+name = "aelt-duckdb"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+aelt-abi = { path = "../../crates/aelt-abi" }
+duckdb = "1.20001"
+serde_json = "1"

@@ -1,0 +1,41 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.a
+*.o
+*.obj
+**/shared-lib/
+
+# Temporary, log, and backup files
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+*.log
+
+# Local test databases and outputs
+/output/
+*.db
+*.sqlite
+*.sqlite3
+*.duckdb
+*.parquet
+
+# OS and IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+PROGRESS.md
+vels_mssql_to_sqlite.yaml

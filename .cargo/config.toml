@@ -1,0 +1,3 @@
+[env]
+DUCKDB_LIB_DIR = { value = "drivers/aelt-duckdb/shared-lib", relative = true }
+DUCKDB_INCLUDE_DIR = { value = "drivers/aelt-duckdb/shared-lib", relative = true }
