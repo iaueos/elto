@@ -9,86 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aelt-abi"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "aelt-cli"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "anyhow",
- "clap",
- "libloading",
- "serde",
- "serde-saphyr",
- "serde_json",
-]
-
-[[package]]
-name = "aelt-duckdb"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "duckdb",
- "serde_json",
-]
-
-[[package]]
-name = "aelt-mssql"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "serde_json",
- "tiberius",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "aelt-parquet"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "arrow-array",
- "arrow-cast",
- "arrow-schema",
- "parquet",
- "serde_json",
-]
-
-[[package]]
-name = "aelt-postgres"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "serde_json",
- "tokio",
- "tokio-postgres",
-]
-
-[[package]]
-name = "aelt-sqlite"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "rusqlite",
- "serde_json",
-]
-
-[[package]]
-name = "aelt-template"
-version = "0.1.0"
-dependencies = [
- "aelt-abi",
- "serde_json",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -805,6 +725,91 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "elto-abi"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+]
+
+[[package]]
+name = "elto-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow-array",
+ "arrow-schema",
+ "clap",
+ "elto-abi",
+ "libloading",
+ "serde",
+ "serde-saphyr",
+]
+
+[[package]]
+name = "elto-duckdb"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "duckdb",
+ "elto-abi",
+]
+
+[[package]]
+name = "elto-mssql"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "elto-abi",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "elto-parquet"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "elto-abi",
+ "parquet",
+]
+
+[[package]]
+name = "elto-postgres"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "elto-abi",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
+name = "elto-sqlite"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "elto-abi",
+ "rusqlite",
+]
+
+[[package]]
+name = "elto-template"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "elto-abi",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1425,7 +1430,6 @@ version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
- "cc",
  "pkg-config",
  "sqlite-wasm-rs",
  "vcpkg",

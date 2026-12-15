@@ -1,0 +1,15 @@
+[package]
+name = "elto-mssql"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elto-abi = { path = "../../crates/elto-abi" }
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = { version = "60", features = ["ffi"] }
+tiberius = "0.13"
+tokio = { version = "1", features = ["rt", "net"] }
+tokio-util = { version = "0.7", features = ["compat"] }

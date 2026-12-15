@@ -1,3 +1,9 @@
 [env]
-DUCKDB_LIB_DIR = { value = "drivers/aelt-duckdb/shared-lib", relative = true }
-DUCKDB_INCLUDE_DIR = { value = "drivers/aelt-duckdb/shared-lib", relative = true }
+DUCKDB_LIB_DIR = { value = "drivers/elto-duckdb/shared-lib", relative = true }
+DUCKDB_INCLUDE_DIR = { value = "drivers/elto-duckdb/shared-lib", relative = true }
+
+[target.'cfg(target_os = "linux")']
+rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN", "-C", "link-arg=-Wl,-rpath,$ORIGIN/.."]
+
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-rpath,@loader_path", "-C", "link-arg=-Wl,-rpath,@loader_path/.."]

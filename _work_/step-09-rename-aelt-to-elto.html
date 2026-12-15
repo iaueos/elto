@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>step 9: rename project from aelt to elto</title>
+</head>
+<body>
+<h1>step 9: rename project from aelt to elto</h1>
+
+<h2>prompt given</h2>
+<p>The user confirmed the specification was complete and consistent and instructed to proceed with step 9 (refactoring names from aelt to elto).</p>
+
+<h2>plan and execution</h2>
+<p>Searched all files in crates, drivers, cargo manifests, and cargo config for aelt references. Renamed all eight crate and driver directories, updated workspace and package manifests, updated cargo config paths, and updated rust source symbols and driver entry points.</p>
+
+<h2>changes</h2>
+<ul>
+<li>Directories renamed: crates/aelt-abi to crates/elto-abi, crates/aelt-cli to crates/elto-cli, and drivers/aelt-* (mssql, parquet, sqlite, duckdb, postgres, template) to drivers/elto-*.</li>
+<li>Cargo.toml and crate manifests: updated workspace member paths, package names, binary name, and dependency names from aelt to elto.</li>
+<li>.cargo/config.toml: updated duckdb library and include paths from drivers/aelt-duckdb/shared-lib to drivers/elto-duckdb/shared-lib.</li>
+<li>crates/elto-cli/src/main.rs and crates/elto-cli/src/loader.rs: updated command name to elto, driver filename resolution to elto-prefixed libraries, and entry symbol lookup to elto-init.</li>
+<li>drivers/elto-*/src/lib.rs: updated imports to elto-abi and exported entry function to elto-init.</li>
+<li>PROGRESS.md: marked step 9 complete and set next immediate task to step 10.</li>
+</ul>
+
+<h2>actions taken</h2>
+<p>Ran case-insensitive search confirming zero remaining aelt references across crates, drivers, Cargo.toml, and .cargo/config.toml. Ran cargo check on elto-abi, elto-cli, elto-mssql, elto-parquet, elto-sqlite, elto-postgres, and elto-template; all seven passed with exit code 0 (elto-duckdb was excluded because drivers/elto-duckdb/shared-lib is not populated yet).</p>
+</body>
+</html>

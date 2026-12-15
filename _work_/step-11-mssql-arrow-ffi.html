@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>step 11: migrate elto-mssql to arrow ffi and fix timestamp/rowversion</title>
+</head>
+<body>
+<h1>step 11: migrate elto-mssql to arrow ffi and fix timestamp/rowversion</h1>
+
+<h2>prompt given</h2>
+<p>The user instructed to proceed to step 11.</p>
+
+<h2>plan and execution</h2>
+<p>Read drivers/elto-mssql/Cargo.toml and drivers/elto-mssql/src/lib.rs. Replaced serde-json with arrow-array and arrow-schema (ffi feature enabled), updated column discovery to inspect sql server data types via sys.columns and sys.types, and migrated all source and target vtable functions to arrow ffi.</p>
+
+<h2>changes</h2>
+<ul>
+<li>drivers/elto-mssql/Cargo.toml: removed serde-json and added arrow-array and arrow-schema with the ffi feature.</li>
+<li>drivers/elto-mssql/src/lib.rs: mapped sql server column types (including bit, tinyint, smallint, int, bigint, real, float, binary, varbinary, image, timestamp, and rowversion) to typed arrow data types; selected native binary and numeric columns directly without casting timestamp or rowversion to nvarchar(max); implemented arrow ffi export/import for list-tables, read-objects, read-columns, read-batch, write-objects, ensure-table, and write-batch; mapped arrow types to sql server ddl types and bound typed arrow values natively on insert.</li>
+<li>PROGRESS.md: marked step 11 complete and updated next immediate task to step 12.</li>
+</ul>
+
+<h2>actions taken</h2>
+<p>Ran cargo check -p elto-mssql; compilation succeeded with exit code 0.</p>
+</body>
+</html>

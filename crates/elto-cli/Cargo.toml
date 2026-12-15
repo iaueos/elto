@@ -1,0 +1,18 @@
+[package]
+name = "elto-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "elto"
+path = "src/main.rs"
+
+[dependencies]
+elto-abi = { path = "../elto-abi" }
+anyhow = "1"
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = { version = "60", features = ["ffi"] }
+clap = { version = "4", features = ["derive"] }
+libloading = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "3"

@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/aelt-abi",
-    "crates/aelt-cli",
-    "drivers/aelt-mssql",
-    "drivers/aelt-parquet",
-    "drivers/aelt-sqlite",
-    "drivers/aelt-duckdb",
-    "drivers/aelt-postgres",
-    "drivers/aelt-template",
+    "crates/elto-abi",
+    "crates/elto-cli",
+    "drivers/elto-mssql",
+    "drivers/elto-parquet",
+    "drivers/elto-sqlite",
+    "drivers/elto-duckdb",
+    "drivers/elto-postgres",
+    "drivers/elto-template",
 ]

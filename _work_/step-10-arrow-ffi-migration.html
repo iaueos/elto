@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>step 10: migrate elto-abi, elto-cli, elto-parquet, and elto-template to arrow ffi</title>
+</head>
+<body>
+<h1>step 10: migrate elto-abi, elto-cli, elto-parquet, and elto-template to arrow ffi</h1>
+
+<h2>prompt given</h2>
+<p>The user replied go to execute step 10.</p>
+
+<h2>plan and execution</h2>
+<p>Removed serde, serde-json, and string-freeing helpers from the abi crate and replaced json-based vtable signatures with arrow c data interface structs. Updated the cli loader, pipeline engine, parquet driver, and template driver to pass arrow schemas and record batches directly.</p>
+
+<h2>changes</h2>
+<ul>
+<li>crates/elto-abi/Cargo.toml and crates/elto-abi/src/lib.rs: replaced serde and serde-json with arrow-array and arrow-schema (ffi feature enabled); updated driver vtable signatures to use arrow schema and array ffi pointers; added helpers for schema, record batch, objects, and table-list conversion and ffi export/import.</li>
+<li>crates/elto-cli/Cargo.toml, crates/elto-cli/src/loader.rs, and crates/elto-cli/src/engine.rs: removed serde-json, added arrow-array and arrow-schema, and updated source/target calls and engine row counting to use arrow schemas and record batches.</li>
+<li>drivers/elto-parquet/Cargo.toml and drivers/elto-parquet/src/lib.rs: removed serde-json and arrow-cast, added arrow-select, and implemented direct arrow ffi schema and record batch reading and writing.</li>
+<li>drivers/elto-template/Cargo.toml and drivers/elto-template/src/lib.rs: removed serde-json and updated all template vtable functions to use arrow ffi helpers.</li>
+<li>PROGRESS.md: marked step 10 complete and set next immediate task to step 11.</li>
+</ul>
+
+<h2>actions taken</h2>
+<p>Ran cargo check on elto-abi, elto-cli, elto-parquet, and elto-template; fixed missing array and record batch reader trait imports, then re-ran cargo check and observed all four crates pass with exit code 0.</p>
+</body>
+</html>

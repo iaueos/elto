@@ -121,9 +121,34 @@ Use a Cargo workspace so the host CLI, shared Arrow C-ABI definitions, and each 
 * `crates/elto-cli`: Host binary (`clap`, `serde`, `serde-saphyr`, `libloading`, `anyhow`, `arrow-array`, `arrow-schema`).  
 * `drivers/elto-mssql`: `cdylib` using `tiberius`, `tokio`, `tokio-util`, `arrow-array`, `arrow-schema`.  
 * `drivers/elto-parquet`: `cdylib` using `arrow-array`, `arrow-schema`, `parquet`.  
-* `drivers/elto-sqlite`: `cdylib` using `rusqlite` (`bundled`), `arrow-array`, `arrow-schema`.  
-* `drivers/elto-duckdb`: `cdylib` using `duckdb` dynamically linked against prebuilt `duckdb.lib`/`duckdb.dll` (`DUCKDB_LIB_DIR`, `DUCKDB_INCLUDE_DIR` at build time; `duckdb.dll` next to `elto.exe` or on `PATH` at runtime), `arrow-array`, `arrow-schema`.  
+* `drivers/elto-sqlite`: `cdylib` using `rusqlite` (linked against a precompiled system or downloaded `sqlite3` library via `SQLITE3_LIB_DIR` / `SQLITE3_INCLUDE_DIR`, without the `bundled` feature), `arrow-array`, `arrow-schema`.  
+* `drivers/elto-duckdb`: `cdylib` using `duckdb` dynamically linked against prebuilt `duckdb.lib`/`duckdb.dll` (`libduckdb.so`/`libduckdb.dylib` on Linux/macOS) via `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` in `.cargo/config.toml` at build time, with the shared library next to `elto` or on `PATH`/library path at runtime, `arrow-array`, `arrow-schema`.  
 * `drivers/elto-postgres`: `cdylib` using `tokio-postgres`, `tokio`, `arrow-array`, `arrow-schema`.
+
+### 6.1 Precompiled Native Library Policy
+
+The build system must obtain database access libraries as precompiled binaries (or pure-Rust protocol/format crates) rather than compiling C/C++ database engines from source during `cargo build`:
+
+* **Pure-Rust drivers (`elto-mssql`, `elto-postgres`, `elto-parquet`):** Use `tiberius`, `tokio-postgres`, and `arrow`/`parquet` crates with no native C/C++ database engine compilation.
+* **Precompiled native drivers (`elto-sqlite`, `elto-duckdb`):** Do not enable `bundled` features that compile SQLite or DuckDB from C/C++ source. Instead, link against precompiled `sqlite3` and `libduckdb` binaries provided by the OS or downloaded from official upstream releases and referenced via `.cargo/config.toml` / environment variables (`DUCKDB_LIB_DIR`, `DUCKDB_INCLUDE_DIR`, `SQLITE3_LIB_DIR`, `SQLITE3_INCLUDE_DIR`).
+
+### 6.2 X-Copy Deployment Package
+
+The repository provides packaging scripts (`scripts/package.sh` for Linux/macOS and `scripts/package.ps1` for Windows) to assemble a self-contained x-copy deploy directory (`dist/elto/`):
+
+```text
+dist/elto/
+├── elto (or elto.exe)
+├── duckdb.dll / libduckdb.so / libduckdb.dylib (and any other precompiled shared libs)
+└── drivers/
+    ├── elto_mssql.dll (or libelto_mssql.so / libelto_mssql.dylib)
+    ├── elto_parquet.dll (or libelto_parquet.so / libelto_parquet.dylib)
+    ├── elto_sqlite.dll (or libelto_sqlite.so / libelto_sqlite.dylib)
+    ├── elto_duckdb.dll (or libelto_duckdb.so / libelto_duckdb.dylib)
+    └── elto_postgres.dll (or libelto_postgres.so / libelto_postgres.dylib)
+```
+
+`.cargo/config.toml` sets `rpath` (`$ORIGIN` on Linux, `@loader_path` on macOS) so the executable and driver libraries locate co-located shared libraries in `dist/elto/` without requiring `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, or `PATH` modifications.
 
 ## 7\. Antigravity Free-Tier Handoff & Progress Tracking (`PROGRESS.md`)
 
@@ -154,14 +179,14 @@ Because Antigravity's free tier has a weekly work-weighted quota and fresh agent
 - `elto_abi::DriverVTable`: C-ABI FFI table using `FFI_ArrowSchema` and `FFI_ArrowArray` (no JSON)
 
 ## Next Immediate Task
-- **Target Step:** Step 9A
-- **Files to Edit:** `Cargo.toml`, `crates/elto-abi`, `crates/elto-cli`, `drivers/elto-parquet`, `drivers/elto-template`, `PROGRESS.md`
-- **Done Criteria:** `serde_json` removed from `elto-abi`; `DriverVTable` uses `FFI_ArrowSchema` and `FFI_ArrowArray` for `list_tables`, `read_objects`, `write_objects`, `read_columns`, `read_batch`, `ensure_table`, and `write_batch`; `cargo check -p elto-abi -p elto-cli -p elto-parquet -p elto-template` passes.
+- **Target Step:** Step 9
+- **Files to Edit:** `Cargo.toml`, `.cargo/config.toml`, `crates/*`, `drivers/*`, `PROGRESS.md`
+- **Done Criteria:** All directories, crate names, prefixes, entry points (`elto_init`), and config paths renamed from `aelt` to `elto`; `cargo check` passes on the renamed crates; `PROGRESS.md` updated to target Step 10.
 ```
 
 ### 7.2 Session Handoff Protocol (Zero Re-Work)
 
-1. **Git Commit Per Step:** Run `git add -A && git commit -m "<step>: <summary>"` locally after every verified step (starting with committing the working Step 8 baseline before Step 9A). If an agent hits quota mid-step and leaves broken code, run `git checkout -- .` before starting the next session.  
+1. **Git Commit Per Step:** Run `git add -A && git commit -m "<step>: <summary>"` locally after every verified step (starting with committing the working Step 8 baseline before Step 9). If an agent hits quota mid-step and leaves broken code, run `git checkout -- .` before starting the next session.  
 2. **Scoped Session Prompt Template:** Start every new Antigravity chat with this exact prompt:  
      
    > "Read `elt-tool-specification.md` and `PROGRESS.md`. Execute ONLY the step listed under `Next Immediate Task` in `PROGRESS.md`. Do not modify already-checked steps or re-read completed driver crates unless needed by the step's compile errors. Run `cargo check`, then update `PROGRESS.md` with the completed step and the next step."  
@@ -176,7 +201,7 @@ Steps 1 through 8 established the workspace, CLI, YAML config, dynamic driver lo
 
 ### Step 9 : Rename previously misnamed projects 
 
-* **Scope:** all project directory name, source name, prefix, function, config toml cargo toml and related from aelt into elto 
+* **Scope:** Rename all project directory names, source names, prefixes, functions, `.cargo/config.toml` (including updating `drivers/aelt-duckdb/shared-lib` to `drivers/elto-duckdb/shared-lib`), `Cargo.toml` manifests, and related references from `aelt` to `elto`.
 
 ### Step 10: Migrate `elto-abi`, `elto-cli`, `elto-parquet`, and `elto-template` to Arrow FFI (Zero JSON)
 
@@ -190,5 +215,5 @@ Steps 1 through 8 established the workspace, CLI, YAML config, dynamic driver lo
 
 ### Step 12: Migrate `elto-sqlite`, `elto-duckdb`, and `elto-postgres` to Arrow FFI
 
-* **Scope:** Update `drivers/elto-sqlite`, `drivers/elto-duckdb`, and `drivers/elto-postgres` to implement the Arrow FFI `DriverVTable` functions (`FFI_ArrowSchema` and `FFI_ArrowArray`) without JSON parsing.  
+* **Scope:** Update `drivers/elto-sqlite`, `drivers/elto-duckdb`, and `drivers/elto-postgres` to implement the Arrow FFI `DriverVTable` functions (`FFI_ArrowSchema` and `FFI_ArrowArray`) without JSON parsing, and remove the `bundled` feature from `drivers/elto-sqlite/Cargo.toml` so it links against a precompiled `sqlite3` library per Section 6.1.  
 * **Verification:** `cargo build --workspace --release` compiles the CLI and all driver libraries cleanly.

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pre-step 9: specification alignment, precompiled libraries, and x-copy packaging</title>
+</head>
+<body>
+<h1>pre-step 9: specification alignment, precompiled libraries, and x-copy packaging</h1>
+
+<h2>prompts given</h2>
+<p>The user asked to check startup markdown files for consistency, verify that database libraries can use precompiled binaries instead of building from source, add x-copy deployment packaging and config updates to step 9, and fix specification and progress file inconsistencies before starting step 9.</p>
+
+<h2>plan and execution</h2>
+<p>Read the workspace markdown files, cargo manifests, cargo lockfile, and cargo config to verify dependencies and inconsistencies. Updated the documentation and progress tracker, added linker rpath settings for linux and macos, and created cross-platform packaging scripts.</p>
+
+<h2>changes</h2>
+<ul>
+<li>README.md: updated prerequisites and build steps to use precompiled sqlite3 and libduckdb binaries and documented the x-copy packaging commands.</li>
+<li>elt-tool-specification.md: removed the bundled feature from sqlite in section 6, added section 6.1 (precompiled native library policy) and section 6.2 (x-copy deployment package), explicitly listed .cargo/config.toml in step 9, assigned sqlite bundled removal to step 12, and aligned section 7.1 next immediate task with step 9.</li>
+<li>PROGRESS.md: added locked public interfaces and next immediate task sections targeting step 9.</li>
+<li>.cargo/config.toml: added linux and macos rpath flags so co-located shared libraries are found without modifying system library paths.</li>
+<li>scripts/package.sh and scripts/package.ps1: added scripts to build the workspace in release mode and assemble dist/elto with the executable, drivers folder, and shared libraries.</li>
+</ul>
+
+<h2>actions taken</h2>
+<p>Verified cargo config parsing with cargo check offline and marked scripts/package.sh executable.</p>
+</body>
+</html>

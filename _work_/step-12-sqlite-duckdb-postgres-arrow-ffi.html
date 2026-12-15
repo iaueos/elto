@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>step 12: migrate elto-sqlite, elto-duckdb, and elto-postgres to arrow ffi</title>
+</head>
+<body>
+<h1>step 12: migrate elto-sqlite, elto-duckdb, and elto-postgres to arrow ffi</h1>
+
+<h2>prompt given</h2>
+<p>The user instructed to run the next step (step 12).</p>
+
+<h2>plan and execution</h2>
+<p>Read the manifests and source files for elto-sqlite, elto-duckdb, and elto-postgres. Removed serde-json from all three drivers, removed the bundled feature from rusqlite in elto-sqlite, and migrated all three drivers to export and import arrow schemas and record batches directly via arrow ffi.</p>
+
+<h2>changes</h2>
+<ul>
+<li>drivers/elto-sqlite/Cargo.toml and drivers/elto-sqlite/src/lib.rs: removed bundled feature from rusqlite and serde-json; added arrow-array and arrow-schema (ffi feature); mapped sqlite column affinities to arrow types, implemented typed batch reading and writing inside transactions, and migrated all vtable functions to arrow ffi.</li>
+<li>drivers/elto-duckdb/Cargo.toml and drivers/elto-duckdb/src/lib.rs: removed serde-json; added arrow-array and arrow-schema (ffi feature); mapped duckdb information-schema types to arrow types, implemented typed batch reading and writing inside transactions, and migrated all vtable functions to arrow ffi.</li>
+<li>drivers/elto-postgres/Cargo.toml and drivers/elto-postgres/src/lib.rs: removed serde-json; added arrow-array and arrow-schema (ffi feature); mapped postgres column types (including bytea as binary) to arrow types, implemented typed batch reading and parameterized transactional inserts, and migrated all vtable functions to arrow ffi.</li>
+<li>PROGRESS.md: marked step 12 complete and noted all planned steps 1 through 12 are complete.</li>
+</ul>
+
+<h2>actions taken</h2>
+<p>Ran cargo build --workspace --release; all eight workspace crates (elto-abi, elto-cli, elto-mssql, elto-parquet, elto-sqlite, elto-duckdb, elto-postgres, and elto-template) compiled cleanly with exit code 0.</p>
+</body>
+</html>

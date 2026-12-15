@@ -1,4 +1,4 @@
-# elt tool (`elto`)
+# elt tool (`elto`) 
 
 Single, self-contained Rust Extract-Load-Transfer (ELT) executable (`elto`) that extracts table schemas, row data, and database object definitions (`views`, `stored procedures`, `functions`, `user-defined table types`) from supported sources and loads them into supported targets using a single YAML task file.
 
@@ -6,18 +6,19 @@ Single, self-contained Rust Extract-Load-Transfer (ELT) executable (`elto`) that
 
 | Backend | Role | Connection URI Format | Catalog (`__objects__`) Behavior |
 | :--- | :--- | :--- | :--- |
-| SQLite | Source / Target | `sqlite://path/to/db.sqlite` | Reads/writes `views` and `triggers` via `sqlite_master` |
-| PostgreSQL | Source / Target | `postgres://user:pass@host:5432/db` | Reads/writes non-system views (`pg_views`) and functions/procedures (`pg_proc`) |
-| SQL Server | Source | `mssql://user:pass@host:1433/db?TrustServerCertificate=true` | Reads views, procedures, functions (`sys.objects` / `sys.sql_modules`), and `sys.table_types` |
-| DuckDB | Source / Target | `duckdb://path/to/db.duckdb` | Reads/writes user views (`duckdb_views()`) and functions (`duckdb_functions()`) |
-| Parquet | Source / Target | `parquet://path/to/directory` | No-op as source; writes `<table_name>.parquet` and `__objects__.parquet` as target |
+| SQLite | Source / Target | `sqlite://path/to/db.sqlite` | Reads/writes non-system table, `views` and `triggers` via `sqlite_master` |
+| PostgreSQL | Source / Target | `postgres://user:pass@host:5432/db` | Reads/writes non-system table, views (`pg_views`) and functions/procedures (`pg_proc`), triggers, sequences |
+| SQL Server | Source | `mssql://user:pass@host:1433/db?TrustServerCertificate=true` | Reads views, procedures, functions (`sys.objects` / `sys.sql_modules`), and `sys.table_types`, triggers. sequence |
+| DuckDB | Source / Target | `duckdb://path/to/db.duckdb` | Reads/writes tables, views (`duckdb_views()`) and functions (`duckdb_functions()`) and triggers |
+| Parquet | Source / Target | `parquet://path/to/directory` | read as source; writes `<table_name>.parquet` and `__objects__.parquet` as target |
 
 ## Prerequisites
 
 - **Rust toolchain** (`rustc` and `cargo`, latest stable)
-- **C/C++ build tools** (required to compile bundled `rusqlite` and `duckdb` native dependencies):
-  - Windows: Visual Studio Build Tools with C++ workload (or MSVC toolchain)
-  - Linux: `gcc` / `clang`, `make`, and `cmake`
+- **Precompiled database libraries (no local C/C++ engine builds):**
+  - `mssql`, `postgres`, and `parquet` use pure-Rust crates (`tiberius`, `tokio-postgres`, `arrow`/`parquet`) and require no external native libraries.
+  - `sqlite` (`rusqlite` without `bundled`) links against a precompiled `sqlite3` library (`libsqlite3` from your OS package manager, or prebuilt `sqlite3` binaries via `SQLITE3_LIB_DIR` and `SQLITE3_INCLUDE_DIR`).
+  - `duckdb` (`duckdb` without `bundled`) links against the official precompiled `libduckdb` release archive instead of compiling DuckDB from C++ source.
 
 ## Building from Source
 
@@ -28,23 +29,45 @@ git clone https://github.com/iaueos/elto.git
 cd elto
 ```
 
-2. Verify dependencies and check compilation:
+2. Obtain precompiled native libraries (if not already installed on the system):
+   - Download the precompiled `libduckdb` archive for your platform from DuckDB releases and extract its library and header files into `drivers/elto-duckdb/shared-lib` (configured via `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` in `.cargo/config.toml`). Ensure `duckdb.dll` / `libduckdb.so` / `libduckdb.dylib` is next to the executable or on your library search path at runtime.
+   - Ensure a precompiled `sqlite3` library is available (`libsqlite3` on Linux/macOS, or prebuilt `sqlite3` binaries via `SQLITE3_LIB_DIR` and `SQLITE3_INCLUDE_DIR` on Windows).
+
+3. Verify dependencies and check compilation:
 
 ```bash
 cargo check
 ```
 
-3. Compile the standalone release binary:
+4. Compile the standalone release binary:
 
 ```bash
-cargo build --release
+cargo build --release   
 ```
 
 The compiled executable is generated at:
 - Windows: `target\release\elto.exe`
 - Linux/macOS: `target/release/elto`
 
-*(Note: Compiling with bundled DuckDB C++ sources may take several minutes on a clean build.)*
+*(Note: Because all drivers use pure-Rust crates or precompiled native libraries, builds avoid compiling C/C++ database engines from source.)*
+
+## X-Copy Deployment Package
+
+To build a portable, self-contained bundle containing the main CLI executable, the `drivers/` directory, and required shared libraries (such as `duckdb.dll` / `libduckdb.so` / `libduckdb.dylib`):
+
+- **Linux / macOS:**
+
+```bash
+./scripts/package.sh
+```
+
+- **Windows (PowerShell):**
+
+```powershell
+.\scripts\package.ps1
+```
+
+Both scripts run `cargo build --release --workspace` and output the deployable folder to `dist/elto/`, which can be copied directly to another machine.
 
 ## Usage
 

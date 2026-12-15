@@ -1,0 +1,14 @@
+[package]
+name = "elto-parquet"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+elto-abi = { path = "../../crates/elto-abi" }
+arrow-array = { version = "60", features = ["ffi"] }
+arrow-schema = { version = "60", features = ["ffi"] }
+arrow-select = "60"
+parquet = "60"
