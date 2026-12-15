@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head><title>User-Friendly Output and Error Centralization Plan</title></head>
+<body>
+<h1>User-Friendly Output and Error Centralization Plan</h1>
+
+<h2>Summary of Requirements</h2>
+<p>1. Output progress verbosity reduction: print current task once, print object currently processed, print total rows transferred without accessor words or repetitive prefixes.</p>
+<p>2. Actionable, user-oriented error messages: translate technical driver and low-level engine errors into plain messages indicating the user action needed to fix them.</p>
+<p>3. Centralized error message catalog / string constants resource file: create a dedicated module (for example in crates/elto-cli/src/messages.rs or crates/elto-abi) containing user-facing templates and action guides for straightforward internationalization (i18n).</p>
+
+<h2>Where and What to Change</h2>
+<ul>
+  <li><strong>crates/elto-cli/src/messages.rs</strong> (new file):
+    <ul>
+      <li>Centralized resource file for message strings and templates.</li>
+      <li>Error catalog mapping common failure patterns (driver missing, connection failed, authentication failed, table not found, bad URI scheme, disk full or write permission denied) to actionable explanations and recommended next steps.</li>
+      <li>Formatting functions for progress reporting and final summaries.</li>
+    </ul>
+  </li>
+  <li><strong>crates/elto-cli/src/main.rs</strong>:
+    <ul>
+      <li>Declare <code>mod messages;</code>.</li>
+      <li>Catch pipeline errors at top-level and print the clean, actionable error summary formatted via the messages catalog rather than dumping raw technical stack traces directly to the user.</li>
+    </ul>
+  </li>
+  <li><strong>crates/elto-cli/src/engine.rs</strong>:
+    <ul>
+      <li>Streamline progress logging:
+        <ul>
+          <li>Print task identifier once when starting: e.g. <code>task &lt;name&gt;</code>.</li>
+          <li>When processing objects: print the object/table name directly, e.g. <code>__objects__</code> or <code>&lt;table_name&gt;</code>.</li>
+          <li>On completion of a table: print total rows transferred directly, e.g. <code>&lt;table_name&gt;: &lt;row_count&gt; rows</code>.</li>
+        </ul>
+      </li>
+      <li>Intercept raw technical errors from drivers and map them through the centralized error message catalog.</li>
+    </ul>
+  </li>
+  <li><strong>crates/elto-cli/src/loader.rs</strong>:
+    <ul>
+      <li>Use centralized message keys for driver loading errors (e.g., driver file not found with advice to check drivers directory or URI scheme).</li>
+    </ul>
+  </li>
+  <li><strong>PROGRESS.md</strong>:
+    <ul>
+      <li>Add Step 14 for Progress Output Streamlining and Centralized Actionable Error Message Catalog.</li>
+    </ul>
+  </li>
+</ul>
+</body>
+</html>

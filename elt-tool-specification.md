@@ -23,7 +23,7 @@ elto <task.yaml>
 
 ### Top-Level Fields
 
-* `tasks` (`list<Task>`, required): Sequential list of ELT tasks. (Driver libraries are resolved implicitly from each `source` / `target` URI scheme: `<exe_dir>/elto_<scheme>.dll` then `./drivers/elto_<scheme>.dll`.)
+* `tasks` (`list<Task>`, required): Sequential list of ELT tasks. (Driver libraries are resolved implicitly from each `source` / `target` URI scheme per Section 1: `elto_<scheme>.dll`, `libelto_<scheme>.so`, or `libelto_<scheme>.dylib` in `<exe_dir>` then `./drivers/`.)
 
 ### Task Object Fields
 
@@ -80,7 +80,7 @@ Each driver crate compiles as `crate-type = ["cdylib"]` and exports a single C e
   * `list_tables(handle: *mut c_void, out_schema: *mut FFI_ArrowSchema, out_array: *mut FFI_ArrowArray) -> i32`  
   * `read_objects(handle: *mut c_void, out_schema: *mut FFI_ArrowSchema, out_array: *mut FFI_ArrowArray) -> i32`  
   * `read_columns(handle: *mut c_void, table: *const c_char, out_schema: *mut FFI_ArrowSchema) -> i32`  
-  * `read_batch(handle: *mut c_void, table: *const c_char, batch_size: usize, out_schema: *mut FFI_ArrowSchema, out_array: *mut FFI_ArrowArray) -> i32` (returning `0` rows signals EOF)  
+  * `read_batch(handle: *mut c_void, table: *const c_char, batch_size: usize, out_schema: *mut FFI_ArrowSchema, out_array: *mut FFI_ArrowArray) -> i32` (returns `0` on success or non-zero on error; an `out_array` with `0` rows on success signals EOF)  
   * `close_source(handle: *mut c_void)`  
 * **Target VTable Functions:**  
   * `connect_target(uri: *const c_char) -> *mut c_void`  
@@ -101,7 +101,7 @@ Every driver `.dll`/`.so` implements **both** source and target functions using 
 | Driver Crate | URI Scheme | Source Behavior (Read to Arrow FFI) | Target Behavior (Write from Arrow FFI) |
 | :---- | :---- | :---- | :---- |
 | **`elto-mssql`** | `mssql://...` | Queries `sys.tables`, `sys.columns`, `sys.types`, `sys.objects` \+ `sys.sql_modules` \+ `sys.table_types` \+ `sys.partitions`/`sys.allocation_units` for `CREATE TABLE` DDL, `object_id`, `created`, `modified`, `row_count`, `total`, `usage`; reads typed values natively (including `timestamp`/`rowversion` as binary bytes without `CAST(... AS NVARCHAR(MAX))`) into Arrow arrays | Maps Arrow field types to SQL Server DDL (`NVARCHAR(MAX)`, `BIGINT`, `DOUBLE PRECISION`, `VARBINARY(MAX)`, etc.) and inserts batch rows inside transactions |
-| **`elto-parquet`** | `parquet://...` | Lists `*.parquet` files, reads Arrow schema and `RecordBatch`es, and exports directly via Arrow C Data Interface (`read_objects` returns empty 10-column Arrow batch) | Writes `<table>.parquet` and `__objects__.parquet` directly from imported Arrow schema and `RecordBatch`es |
+| **`elto-parquet`** | `parquet://...` | Lists `*.parquet` files (excluding `__objects__.parquet`), reads Arrow schema and `RecordBatch`es, and exports directly via Arrow C Data Interface; `read_objects` reads `__objects__.parquet` if present (or returns an empty 10-column Arrow batch if absent) | Writes `<table>.parquet` and `__objects__.parquet` directly from imported Arrow schema and `RecordBatch`es |
 | **`elto-sqlite`** | `sqlite://...` | Queries `sqlite_master` & `PRAGMA table_info`, extracts tables/views/triggers with `rowid` (`object_id`), `COUNT(*)` (`row_count`), and `dbstat` storage sizes when available; builds Arrow arrays from SQLite values | Creates tables and `__objects__` with `TEXT` / `INTEGER` / `REAL` / `BLOB` columns matching Arrow types; reads Arrow arrays directly and inserts batches inside transactions |
 | **`elto-duckdb`** | `duckdb://...` | Queries `information_schema`, `duckdb_views()`, `duckdb_functions()`; reads rows/columns into Arrow arrays | Creates tables and `__objects__` with DuckDB types matching Arrow schema; reads Arrow arrays directly and inserts batches inside transactions |
 | **`elto-postgres`** | `postgres://...` | Queries `information_schema`, `pg_views`, `pg_proc`; decodes native Postgres values (including `BYTEA` as bytes) into Arrow arrays | Creates tables and `__objects__` with Postgres types (`TEXT`, `BIGINT`, `DOUBLE PRECISION`, `BYTEA`, etc.) matching Arrow schema; reads Arrow arrays directly and inserts batches inside transactions |
@@ -176,7 +176,7 @@ Because Antigravity's free tier has a weekly work-weighted quota and fresh agent
 ## Locked Public Interfaces (Do Not Rewrite Unless Broken)
 - CLI: `elto <task.yaml>` (no flags)
 - `config::TaskConfig`: `name`, `source`, `target`, `batch_size` (default `1000`), `data-transfer` (default `true`), `tables`
-- `elto_abi::DriverVTable`: C-ABI FFI table using `FFI_ArrowSchema` and `FFI_ArrowArray` (no JSON)
+- `elto_abi::DriverVTable`: C-ABI FFI table (migrated from JSON to `FFI_ArrowSchema` and `FFI_ArrowArray` in Step 10; locked thereafter)
 
 ## Next Immediate Task
 - **Target Step:** Step 9

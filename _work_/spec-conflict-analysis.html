@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head><title>Spec conflict analysis</title></head>
+<body>
+<h1>Spec conflict analysis</h1>
+<h2>Prompt</h2>
+<p>Analyze the spec in elt-tool-specification.md to check if there is a conflicting entry.</p>
+<h2>Plan and actions</h2>
+<p>Read elt-tool-specification.md in full and cross-check all sections for contradictions, ambiguities, and ordering conflicts. No code or spec files were modified.</p>
+<h2>Findings</h2>
+<ul>
+<li>Section 7.1 locked public interfaces vs step 10: DriverVTable is listed as locked with Arrow FFI and no JSON before step 10, while step 10 instructs removing JSON and updating DriverVTable to Arrow FFI.</li>
+<li>Section 7.1 completed steps 1 through 8 vs step 9: Steps 1 through 8 list elto crate and driver names, while step 9 is still pending to rename them from aelt to elto, and section 7.2 forbids modifying already-checked steps.</li>
+<li>Section 4.2 read-batch signature vs return convention: All VTable functions return a 32-bit integer status code, yet read-batch states that returning zero rows signals end of file, which is ambiguous between row count and status code.</li>
+<li>Section 3 and 5.1 parquet objects vs symmetric behavior: Object extraction is always enabled on data-transfer runs and parquet writes an objects file, yet parquet source behavior returns an empty 10-column objects batch instead of reading it back.</li>
+<li>Section 3 vs section 1 and 6.2 driver filenames: Section 3 only lists Windows dynamic library naming, whereas sections 1 and 6.2 specify platform-specific naming for Linux and macOS as well.</li>
+</ul>
+</body>
+</html>

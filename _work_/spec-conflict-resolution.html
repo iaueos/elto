@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head><title>Spec conflict resolution</title></head>
+<body>
+<h1>Spec conflict resolution</h1>
+<h2>Prompt</h2>
+<p>Update elt-tool-specification.md to resolve the reported spec conflicts: clarify DriverVTable migration in step 10, defer item 2, fix read-batch return semantics, harden parquet object symmetry, and list all platform library filenames.</p>
+<h2>Plan and actions</h2>
+<p>Edited elt-tool-specification.md with four targeted replacements across sections 3, 4.2, 5.1, and 7.1. Left section 7.1 steps 1 through 8 vs step 9 unchanged as requested.</p>
+<h2>Changes</h2>
+<ul>
+<li>Section 3: Listed Windows, Linux, and macOS driver library filenames matching section 1.</li>
+<li>Section 4.2: Clarified that read-batch returns 0 on success or non-zero on error, and an output array with 0 rows on success signals end of file.</li>
+<li>Section 5.1: Updated parquet source behavior to exclude the objects parquet file from table listing and read it in read-objects when present (returning an empty 10-column batch only when absent).</li>
+<li>Section 7.1: Clarified that DriverVTable is migrated from json to Arrow ffi in step 10 and locked thereafter.</li>
+</ul>
+</body>
+</html>

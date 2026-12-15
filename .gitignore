@@ -13,6 +13,7 @@
 *.o
 *.obj
 **/shared-lib/
+**/dist/
 
 # Temporary, log, and backup files
 *.tmp

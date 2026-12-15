@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head><title>Step 13 spec hardening plan</title></head>
+<body>
+<h1>Step 13 spec hardening and verification plan</h1>
+<h2>Context</h2>
+<p>elt-tool-specification.md was updated to clarify DriverVTable migration timing, read-batch status code vs empty array EOF semantics, parquet object symmetry, and multi-platform driver library filenames.</p>
+<h2>Where and what to check or change</h2>
+<ul>
+<li>drivers/elto-parquet/src/lib.rs (list-tables, read-objects, read-batch): Verify list-tables excludes the objects table, read-objects reads the objects parquet file when present and returns an empty 10-column batch when absent, and read-batch returns 0 with an empty RecordBatch on EOF. Add unit tests covering round-trip object preservation and EOF behavior.</li>
+<li>crates/elto-cli/src/loader.rs and crates/elto-cli/src/engine.rs: Verify read-batch checks non-zero return codes as errors and stops on 0-row batches on success.</li>
+<li>crates/elto-abi/src/lib.rs: Optionally add doc comments on DriverVTable documenting the 0-on-success / non-zero-on-error convention and 0-row batch EOF convention (without changing the C ABI struct layout).</li>
+<li>drivers/elto-mssql/src/lib.rs, drivers/elto-sqlite/src/lib.rs, drivers/elto-duckdb/src/lib.rs, drivers/elto-postgres/src/lib.rs, drivers/elto-template/src/lib.rs: Verify every driver's read-batch implementation returns 0 with an empty RecordBatch on EOF and non-zero only on error.</li>
+<li>Verification: Run cargo test --workspace and cargo build --workspace --release.</li>
+</ul>
+</body>
+</html>

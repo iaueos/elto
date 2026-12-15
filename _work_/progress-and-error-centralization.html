@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head><title>Progress and Error Centralization Reference</title></head>
+<body>
+<h1>Progress Output Streamlining and Centralized Actionable Error Messages</h1>
+
+<h2>Prompt Summary</h2>
+<p>User requested removing repetitive progress text, printing current task once, showing current object being processed, and printing total rows transferred without accessor words. In addition, error messages must be plain, user-actionable instead of overly technical, and centralized into a single string resource module for i18n support.</p>
+
+<h2>Planned Actions</h2>
+<p>Documented the design and target changes in this reference file and recorded Step 14 in PROGRESS.md for subsequent execution.</p>
+
+<h2>Detailed Target Locations and Modifications</h2>
+<ul>
+  <li>crates/elto-cli/src/messages.rs:
+    <p>Create a centralized string constants and message formatting catalog. Provide user-actionable text mappings for common failure scenarios (driver missing, connection refusal, credential errors, missing source tables, disk write permissions) alongside progress formatting templates.</p>
+  </li>
+  <li>crates/elto-cli/src/engine.rs:
+    <p>Update run_pipeline logging to eliminate repetitive prefixing. Print the task header once on task start. When synchronizing, print the object name directly, followed by final row counts transferred without extra accessor text. Route errors through the centralized message catalog.</p>
+  </li>
+  <li>crates/elto-cli/src/loader.rs:
+    <p>Map driver resolution and loading failures to user-actionable guidance using constants from messages.rs.</p>
+  </li>
+  <li>crates/elto-cli/src/main.rs:
+    <p>Include the messages module and format top-level failures to output concise problem statements and resolution steps rather than raw trace dumps.</p>
+  </li>
+</ul>
+</body>
+</html>

@@ -14,3 +14,4 @@
 - Do not mention the AI's own limitations, disclaimers, or lack of capabilities, unless the user asks.
 - do coding changes to code files directly without confirmation.
 - after doing each step, summarize the prompt given, what is AI plan and doing, what is the changes and what action taken inside  a plain HTML file without much formatting, font, or colors, inside a _work_ directory
+- do document edit/generation without confirmation when there is specific user prompt asking for it 
