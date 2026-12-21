@@ -5,11 +5,14 @@ use anyhow::{Context, Result};
 
 use crate::config::PipelineConfig;
 use crate::loader::{extract_scheme, resolve_driver_path, LoadedDriver};
+use crate::messages::MessageKey;
 
 pub fn run_pipeline(cfg: &PipelineConfig) -> Result<()> {
     let mut cache: HashMap<String, Arc<LoadedDriver>> = HashMap::new();
 
     for task in &cfg.tasks {
+        println!("{}", MessageKey::TaskStart { name: task.name.clone() });
+
         let source_scheme = extract_scheme(&task.source)
             .with_context(|| format!("task={} invalid source URI", task.name))?;
         let source_driver = get_or_load_driver(&source_scheme, &mut cache)
@@ -36,6 +39,7 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<()> {
             task.tables.clone()
         };
 
+        println!("{}", MessageKey::ProcessingObject { object: "__objects__".to_string() });
         let objects = source_conn.read_objects().with_context(|| {
             format!(
                 "task={} driver={} read_objects failed",
@@ -52,13 +56,15 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<()> {
                 .map(|t| resolve_target_table(t, default_schema, single_schema))
                 .collect();
             println!(
-                "plan task={} source={} target={} batch_size={} objects={} tables={:?}",
-                task.name,
-                task.source,
-                task.target,
-                task.batch_size,
-                objects.num_rows(),
-                target_tables
+                "{}",
+                MessageKey::PlanOnly {
+                    task: task.name.clone(),
+                    source: task.source.clone(),
+                    target: task.target.clone(),
+                    batch_size: task.batch_size,
+                    objects_count: objects.num_rows(),
+                    tables: target_tables,
+                }
             );
             continue;
         }
@@ -87,6 +93,8 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<()> {
 
         for source_table in &tables {
             let target_table = resolve_target_table(source_table, default_schema, single_schema);
+            println!("{}", MessageKey::ProcessingObject { object: target_table.clone() });
+
             let columns = source_conn.read_columns(source_table).with_context(|| {
                 format!(
                     "task={} table={} driver={} read_columns failed",
@@ -146,8 +154,11 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<()> {
                 )
             })?;
             println!(
-                "completed task={} table={} rows={}",
-                task.name, target_table, total_rows
+                "{}",
+                MessageKey::TableCompleted {
+                    table: target_table,
+                    rows: total_rows
+                }
             );
         }
     }

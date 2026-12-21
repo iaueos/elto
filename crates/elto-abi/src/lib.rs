@@ -37,6 +37,8 @@ pub struct DriverVTable {
         table: *const c_char,
         out_schema: *mut FFI_ArrowSchema,
     ) -> i32,
+    /// Function pointers return 0 on success, or non-zero error status code.
+    /// On EOF, read_batch returns status code 0 and an empty RecordBatch (0 rows).
     pub read_batch: unsafe extern "C" fn(
         handle: *mut c_void,
         table: *const c_char,

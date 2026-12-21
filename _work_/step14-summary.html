@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Work Summary - Step 14</title>
+</head>
+<body>
+    <h1>Work Summary - Step 14 Implementation</h1>
+    
+    <h2>Prompt Summary</h2>
+    <p>Complete Step 14 from PROGRESS.md: Streamline progress output and centralize actionable error messages for i18n support according to specifications.</p>
+    
+    <h2>AI Plan & Action Taken</h2>
+    <p>1. Created centralized message catalog in <code>crates/elto-cli/src/messages.rs</code> with <code>MessageKey</code> enum and actionable error formatter <code>format_error_actionable</code>.</p>
+    <p>2. Updated CLI execution in <code>crates/elto-cli/src/main.rs</code> to map pipeline errors via centralized actionable error catalog and exit cleanly.</p>
+    <p>3. Refactored output verbosity in <code>crates/elto-cli/src/engine.rs</code> to print task start once, current object being processed, and concise row completion count.</p>
+    <p>4. Verified code quality via workspace unit tests and release builds.</p>
+    <p>5. Marked Step 14 complete in <code>PROGRESS.md</code>.</p>
+    
+    <h2>Changes Made</h2>
+    <ul>
+        <li><code>crates/elto-cli/src/messages.rs</code>: Created new file.</li>
+        <li><code>crates/elto-cli/src/main.rs</code>: Handled errors with centralized catalog.</li>
+        <li><code>crates/elto-cli/src/engine.rs</code>: Integrated <code>MessageKey</code> for progress logging.</li>
+        <li><code>PROGRESS.md</code>: Marked Step 14 completed.</li>
+    </ul>
+</body>
+</html>

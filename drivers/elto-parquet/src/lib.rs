@@ -560,3 +560,122 @@ static VTABLE: DriverVTable = DriverVTable {
 pub extern "C" fn elto_init() -> *const DriverVTable {
     &VTABLE
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::builder::StringBuilder;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> std::io::Result<Self> {
+            let mut p = std::env::temp_dir();
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            p.push(format!("elto_parquet_test_{}_{}", std::process::id(), unique));
+            fs::create_dir_all(&p)?;
+            Ok(Self(p))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_parquet_objects_symmetry_and_eof() {
+        let temp_dir = TempDir::new().unwrap();
+        let uri = format!("parquet://{}", temp_dir.path().display());
+        let c_uri = CString::new(uri).unwrap();
+
+        unsafe {
+            let handle = connect_source(c_uri.as_ptr());
+            assert!(!handle.is_null());
+
+            // 1. read_objects when absent -> empty 10-column batch
+            let mut schema = std::mem::zeroed();
+            let mut array = std::mem::zeroed();
+            let res = read_objects(handle, &mut schema, &mut array);
+            assert_eq!(res, 0);
+            let batch = import_record_batch(&schema, &array).unwrap();
+            assert_eq!(batch.num_columns(), 10);
+            assert_eq!(batch.num_rows(), 0);
+
+            // 2. list_tables excludes __objects__
+            let res = list_tables(handle, &mut schema, &mut array);
+            assert_eq!(res, 0);
+            let tables_batch = import_record_batch(&schema, &array).unwrap();
+            assert_eq!(tables_batch.num_rows(), 0);
+
+            close_source(handle);
+
+            // 3. Write objects to target
+            let target_handle = connect_target(c_uri.as_ptr());
+            assert!(!target_handle.is_null());
+
+            let mut b0 = StringBuilder::new();
+            b0.append_value("dbo");
+            let mut b1 = StringBuilder::new();
+            b1.append_value("TABLE");
+            let mut b2 = StringBuilder::new();
+            b2.append_value("users");
+            let mut b3 = StringBuilder::new();
+            b3.append_value("CREATE TABLE users (id INT)");
+            let mut b4 = StringBuilder::new();
+            b4.append_value("101");
+            let mut b5 = StringBuilder::new();
+            b5.append_null();
+            let mut b6 = StringBuilder::new();
+            b6.append_null();
+            let mut b7 = StringBuilder::new();
+            b7.append_value("10");
+            let mut b8 = StringBuilder::new();
+            b8.append_value("1.0");
+            let mut b9 = StringBuilder::new();
+            b9.append_value("0.8");
+
+            let cols: Vec<arrow_array::ArrayRef> = vec![
+                Arc::new(b0.finish()),
+                Arc::new(b1.finish()),
+                Arc::new(b2.finish()),
+                Arc::new(b3.finish()),
+                Arc::new(b4.finish()),
+                Arc::new(b5.finish()),
+                Arc::new(b6.finish()),
+                Arc::new(b7.finish()),
+                Arc::new(b8.finish()),
+                Arc::new(b9.finish()),
+            ];
+            let obj_batch = RecordBatch::try_new(elto_abi::objects_schema(), cols).unwrap();
+            export_record_batch(&obj_batch, &mut schema, &mut array).unwrap();
+
+            let res = write_objects(target_handle, &schema, &array);
+            assert_eq!(res, 0);
+            close_target(target_handle);
+
+            // 4. Read objects back & verify list_tables still excludes __objects__
+            let read_handle = connect_source(c_uri.as_ptr());
+            let res = read_objects(read_handle, &mut schema, &mut array);
+            assert_eq!(res, 0);
+            let read_obj = import_record_batch(&schema, &array).unwrap();
+            assert_eq!(read_obj.num_rows(), 1);
+
+            let res = list_tables(read_handle, &mut schema, &mut array);
+            assert_eq!(res, 0);
+            let list_b = import_record_batch(&schema, &array).unwrap();
+            assert_eq!(list_b.num_rows(), 0);
+
+            close_source(read_handle);
+        }
+    }
+}
