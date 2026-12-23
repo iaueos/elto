@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread::JoinHandle;
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
@@ -16,14 +18,36 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use elto_abi::{
     c_str_to_str, export_record_batch, export_schema, import_record_batch, import_schema,
-    objects_schema, table_list_to_batch, DriverVTable, OBJECTS_TABLE,
+    objects_schema,
+    sql_loader::{c_dir_to_pathbuf, QueryBook},
+    table_list_to_batch, DriverVTable, OBJECTS_TABLE,
 };
+use futures_util::StreamExt;
 use tokio::runtime::{Builder, Runtime};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls, Row as PgRow};
 
 thread_local! {
     static LAST_CONNECT_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+static DRIVER_DIR: OnceLock<PathBuf> = OnceLock::new();
+static QUERIES: OnceLock<Result<QueryBook, String>> = OnceLock::new();
+
+#[no_mangle]
+pub unsafe extern "C" fn elto_set_driver_dir(dir: *const c_char) {
+    if let Some(path) = c_dir_to_pathbuf(dir) {
+        let _ = DRIVER_DIR.set(path);
+    }
+}
+
+fn queries() -> Result<&'static QueryBook, String> {
+    QUERIES
+        .get_or_init(|| {
+            QueryBook::load_for_driver("elto_postgres", DRIVER_DIR.get().map(|p| p.as_path()))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
 }
 
 fn set_connect_error(msg: String) {
@@ -33,19 +57,55 @@ fn set_connect_error(msg: String) {
     });
 }
 
+struct ActivePgStream {
+    table: String,
+    rx: mpsc::Receiver<Result<RecordBatch, String>>,
+    join: Option<JoinHandle<Option<(Runtime, Client)>>>,
+}
+
 struct PostgresConn {
-    rt: Runtime,
-    client: Client,
+    rt: Option<Runtime>,
+    client: Option<Client>,
     last_error: Option<CString>,
-    cached_schemas: HashMap<String, SchemaRef>,
-    active_table: Option<String>,
-    active_offset: usize,
+    cached_schemas: HashMap<String, (SchemaRef, Vec<String>)>,
+    active_stream: Option<ActivePgStream>,
 }
 
 impl PostgresConn {
     fn set_error(&mut self, msg: String) {
         let sanitized = msg.replace('\0', "");
         self.last_error = CString::new(sanitized).ok();
+    }
+
+    fn finish_active_stream(&mut self) {
+        if let Some(mut stream) = self.active_stream.take() {
+            drop(stream.rx);
+            if let Some(handle) = stream.join.take() {
+                if let Ok(Some((rt, client))) = handle.join() {
+                    self.rt = Some(rt);
+                    self.client = Some(client);
+                }
+            }
+        }
+    }
+
+    fn ensure_conn(&mut self) -> Result<(&Runtime, &mut Client), String> {
+        self.finish_active_stream();
+        let rt = self
+            .rt
+            .as_ref()
+            .ok_or_else(|| "postgres runtime is unavailable after prior stream error".to_string())?;
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| "postgres client is unavailable after prior stream error".to_string())?;
+        Ok((rt, client))
+    }
+}
+
+impl Drop for PostgresConn {
+    fn drop(&mut self) {
+        self.finish_active_stream();
     }
 }
 
@@ -69,12 +129,11 @@ fn connect_inner(uri: &str) -> Result<PostgresConn, String> {
     })?;
 
     Ok(PostgresConn {
-        rt,
-        client,
+        rt: Some(rt),
+        client: Some(client),
         last_error: None,
         cached_schemas: HashMap::new(),
-        active_table: None,
-        active_offset: 0,
+        active_stream: None,
     })
 }
 
@@ -129,22 +188,30 @@ fn arrow_type_to_postgres_ddl(dt: &DataType) -> &'static str {
     }
 }
 
-fn fetch_schema(conn: &mut PostgresConn, table: &str) -> Result<SchemaRef, String> {
-    if let Some(schema) = conn.cached_schemas.get(table) {
-        return Ok(Arc::clone(schema));
+fn is_pg_native_text_type(udt_name: &str) -> bool {
+    matches!(
+        udt_name.to_ascii_lowercase().as_str(),
+        "text" | "varchar" | "bpchar" | "char" | "name" | "citext"
+    )
+}
+
+fn fetch_schema_with_types(
+    conn: &mut PostgresConn,
+    table: &str,
+) -> Result<(SchemaRef, Vec<String>), String> {
+    if let Some(entry) = conn.cached_schemas.get(table) {
+        return Ok((Arc::clone(&entry.0), entry.1.clone()));
     }
     let (schema_name, table_name) = split_schema_table(table);
-    let sql = "SELECT column_name, data_type, udt_name, is_nullable \
-               FROM information_schema.columns \
-               WHERE table_schema = $1 AND table_name = $2 \
-               ORDER BY ordinal_position";
-    let fields = conn.rt.block_on(async {
-        let rows = conn
-            .client
+    let sql = queries()?.get("fetch_schema")?;
+    let (rt, client) = conn.ensure_conn()?;
+    let (fields, udt_names) = rt.block_on(async {
+        let rows = client
             .query(sql, &[&schema_name, &table_name])
             .await
             .map_err(|e| format!("read_columns query failed for {table}: {e}"))?;
-        let mut out = Vec::with_capacity(rows.len());
+        let mut out_fields = Vec::with_capacity(rows.len());
+        let mut out_udts = Vec::with_capacity(rows.len());
         for row in rows {
             let col_name: String = row
                 .try_get(0)
@@ -159,18 +226,23 @@ fn fetch_schema(conn: &mut PostgresConn, table: &str) -> Result<SchemaRef, Strin
                 .try_get(3)
                 .map_err(|e| format!("read_columns decode nullable failed: {e}"))?;
             let nullable = !is_nullable.eq_ignore_ascii_case("NO");
-            out.push(Field::new(
+            out_fields.push(Field::new(
                 col_name,
                 postgres_type_to_arrow(&data_type, &udt_name),
                 nullable,
             ));
+            out_udts.push(udt_name);
         }
-        Ok::<Vec<Field>, String>(out)
+        Ok::<(Vec<Field>, Vec<String>), String>((out_fields, out_udts))
     })?;
     let schema = Arc::new(Schema::new(fields));
     conn.cached_schemas
-        .insert(table.to_string(), Arc::clone(&schema));
-    Ok(schema)
+        .insert(table.to_string(), (Arc::clone(&schema), udt_names.clone()));
+    Ok((schema, udt_names))
+}
+
+fn fetch_schema(conn: &mut PostgresConn, table: &str) -> Result<SchemaRef, String> {
+    fetch_schema_with_types(conn, table).map(|(schema, _)| schema)
 }
 
 unsafe extern "C" fn connect_source(uri: *const c_char) -> *mut c_void {
@@ -199,27 +271,30 @@ unsafe extern "C" fn list_tables(
         return -1;
     }
     let conn = &mut *(handle as *mut PostgresConn);
-    let sql = "SELECT table_schema || '.' || table_name \
-               FROM information_schema.tables \
-               WHERE table_type = 'BASE TABLE' \
-                 AND table_schema NOT IN ('information_schema', 'pg_catalog') \
-                 AND table_name != '__objects__' \
-               ORDER BY table_schema, table_name";
-    let res = conn.rt.block_on(async {
-        let rows = conn
-            .client
-            .query(sql, &[])
-            .await
-            .map_err(|e| format!("list_tables query failed: {e}"))?;
-        let mut tables = Vec::with_capacity(rows.len());
-        for row in rows {
-            let name: String = row
-                .try_get(0)
-                .map_err(|e| format!("list_tables decode failed: {e}"))?;
-            tables.push(name);
+    let sql = match queries().and_then(|q| q.get("list_tables")) {
+        Ok(s) => s,
+        Err(e) => {
+            conn.set_error(e);
+            return -1;
         }
-        Ok::<Vec<String>, String>(tables)
-    });
+    };
+    let res = match conn.ensure_conn() {
+        Ok((rt, client)) => rt.block_on(async {
+            let rows = client
+                .query(sql, &[])
+                .await
+                .map_err(|e| format!("list_tables query failed: {e}"))?;
+            let mut tables = Vec::with_capacity(rows.len());
+            for row in rows {
+                let name: String = row
+                    .try_get(0)
+                    .map_err(|e| format!("list_tables decode failed: {e}"))?;
+                tables.push(name);
+            }
+            Ok::<Vec<String>, String>(tables)
+        }),
+        Err(e) => Err(e),
+    };
     let tables = match res {
         Ok(t) => t,
         Err(e) => {
@@ -250,125 +325,85 @@ unsafe extern "C" fn read_objects(
         return -1;
     }
     let conn = &mut *(handle as *mut PostgresConn);
-    let sql = "SELECT n.nspname, \
-                      'TABLE'::text, \
-                      c.relname, \
-                      'CREATE TABLE ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || ' (' || \
-                      COALESCE(( \
-                          SELECT string_agg( \
-                              quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) || \
-                              CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END, \
-                              ', ' ORDER BY a.attnum \
-                          ) \
-                          FROM pg_attribute a \
-                          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
-                      ), '') || ')', \
-                      c.oid::text, \
-                      GREATEST(c.reltuples, 0)::bigint::text, \
-                      ROUND(pg_total_relation_size(c.oid)::numeric / 1048576.0, 2)::text, \
-                      ROUND(pg_relation_size(c.oid)::numeric / 1048576.0, 2)::text \
-               FROM pg_class c \
-               INNER JOIN pg_namespace n ON n.oid = c.relnamespace \
-               WHERE c.relkind IN ('r', 'p') \
-                 AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND c.relname != '__objects__' \
-               UNION ALL \
-               SELECT schemaname, \
-                      'VIEW'::text, \
-                      viewname, \
-                      COALESCE(definition, ''), \
-                      NULL::text, \
-                      NULL::text, \
-                      NULL::text, \
-                      NULL::text \
-               FROM pg_views \
-               WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
-               UNION ALL \
-               SELECT n.nspname, \
-                      CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END, \
-                      p.proname, \
-                      COALESCE(pg_get_functiondef(p.oid), ''), \
-                      p.oid::text, \
-                      NULL::text, \
-                      NULL::text, \
-                      NULL::text \
-               FROM pg_proc p \
-               INNER JOIN pg_namespace n ON n.oid = p.pronamespace \
-               INNER JOIN pg_language l ON l.oid = p.prolang \
-               WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND p.prokind IN ('f', 'p') \
-                 AND l.lanname NOT IN ('c', 'internal') \
-               ORDER BY 2, 1, 3";
-    let res = conn.rt.block_on(async {
-        let rows = conn
-            .client
-            .query(sql, &[])
-            .await
-            .map_err(|e| format!("read_objects query failed: {e}"))?;
-
-        let mut b_schema = StringBuilder::new();
-        let mut b_type = StringBuilder::new();
-        let mut b_name = StringBuilder::new();
-        let mut b_def = StringBuilder::new();
-        let mut b_id = StringBuilder::new();
-        let mut b_created = StringBuilder::new();
-        let mut b_modified = StringBuilder::new();
-        let mut b_rows = StringBuilder::new();
-        let mut b_total = StringBuilder::new();
-        let mut b_usage = StringBuilder::new();
-
-        for row in rows {
-            b_schema.append_value(
-                row.try_get::<_, String>(0)
-                    .map_err(|e| format!("read_objects decode col 0: {e}"))?,
-            );
-            b_type.append_value(
-                row.try_get::<_, String>(1)
-                    .map_err(|e| format!("read_objects decode col 1: {e}"))?,
-            );
-            b_name.append_value(
-                row.try_get::<_, String>(2)
-                    .map_err(|e| format!("read_objects decode col 2: {e}"))?,
-            );
-            b_def.append_value(
-                row.try_get::<_, String>(3)
-                    .map_err(|e| format!("read_objects decode col 3: {e}"))?,
-            );
-            b_id.append_option(
-                row.try_get::<_, Option<String>>(4)
-                    .map_err(|e| format!("read_objects decode col 4: {e}"))?,
-            );
-            b_created.append_null();
-            b_modified.append_null();
-            b_rows.append_option(
-                row.try_get::<_, Option<String>>(5)
-                    .map_err(|e| format!("read_objects decode col 5: {e}"))?,
-            );
-            b_total.append_option(
-                row.try_get::<_, Option<String>>(6)
-                    .map_err(|e| format!("read_objects decode col 6: {e}"))?,
-            );
-            b_usage.append_option(
-                row.try_get::<_, Option<String>>(7)
-                    .map_err(|e| format!("read_objects decode col 7: {e}"))?,
-            );
+    let sql = match queries().and_then(|q| q.get("read_objects")) {
+        Ok(s) => s,
+        Err(e) => {
+            conn.set_error(e);
+            return -1;
         }
+    };
+    let res = match conn.ensure_conn() {
+        Ok((rt, client)) => rt.block_on(async {
+            let rows = client
+                .query(sql, &[])
+                .await
+                .map_err(|e| format!("read_objects query failed: {e}"))?;
 
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(b_schema.finish()),
-            Arc::new(b_type.finish()),
-            Arc::new(b_name.finish()),
-            Arc::new(b_def.finish()),
-            Arc::new(b_id.finish()),
-            Arc::new(b_created.finish()),
-            Arc::new(b_modified.finish()),
-            Arc::new(b_rows.finish()),
-            Arc::new(b_total.finish()),
-            Arc::new(b_usage.finish()),
-        ];
-        RecordBatch::try_new(objects_schema(), columns)
-            .map_err(|e| format!("failed to build __objects__ RecordBatch: {e}"))
-    });
+            let mut b_schema = StringBuilder::new();
+            let mut b_type = StringBuilder::new();
+            let mut b_name = StringBuilder::new();
+            let mut b_def = StringBuilder::new();
+            let mut b_id = StringBuilder::new();
+            let mut b_created = StringBuilder::new();
+            let mut b_modified = StringBuilder::new();
+            let mut b_rows = StringBuilder::new();
+            let mut b_total = StringBuilder::new();
+            let mut b_usage = StringBuilder::new();
+
+            for row in rows {
+                b_schema.append_value(
+                    row.try_get::<_, String>(0)
+                        .map_err(|e| format!("read_objects decode col 0: {e}"))?,
+                );
+                b_type.append_value(
+                    row.try_get::<_, String>(1)
+                        .map_err(|e| format!("read_objects decode col 1: {e}"))?,
+                );
+                b_name.append_value(
+                    row.try_get::<_, String>(2)
+                        .map_err(|e| format!("read_objects decode col 2: {e}"))?,
+                );
+                b_def.append_value(
+                    row.try_get::<_, String>(3)
+                        .map_err(|e| format!("read_objects decode col 3: {e}"))?,
+                );
+                b_id.append_option(
+                    row.try_get::<_, Option<String>>(4)
+                        .map_err(|e| format!("read_objects decode col 4: {e}"))?,
+                );
+                b_created.append_null();
+                b_modified.append_null();
+                b_rows.append_option(
+                    row.try_get::<_, Option<String>>(5)
+                        .map_err(|e| format!("read_objects decode col 5: {e}"))?,
+                );
+                b_total.append_option(
+                    row.try_get::<_, Option<String>>(6)
+                        .map_err(|e| format!("read_objects decode col 6: {e}"))?,
+                );
+                b_usage.append_option(
+                    row.try_get::<_, Option<String>>(7)
+                        .map_err(|e| format!("read_objects decode col 7: {e}"))?,
+                );
+            }
+
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(b_schema.finish()),
+                Arc::new(b_type.finish()),
+                Arc::new(b_name.finish()),
+                Arc::new(b_def.finish()),
+                Arc::new(b_id.finish()),
+                Arc::new(b_created.finish()),
+                Arc::new(b_modified.finish()),
+                Arc::new(b_rows.finish()),
+                Arc::new(b_total.finish()),
+                Arc::new(b_usage.finish()),
+            ];
+            RecordBatch::try_new(objects_schema(), columns)
+                .map_err(|e| format!("failed to build __objects__ RecordBatch: {e}"))
+        }),
+        Err(e) => Err(e),
+    };
     let batch = match res {
         Ok(b) => b,
         Err(e) => {
@@ -413,87 +448,79 @@ unsafe extern "C" fn read_columns(
     0
 }
 
-fn build_column_array(rows: &[PgRow], col_idx: usize, dt: &DataType) -> Result<ArrayRef, String> {
-    match dt {
-        DataType::Boolean => {
-            let mut b = BooleanBuilder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<bool> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode bool col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
+enum PgColBuilder {
+    Boolean(BooleanBuilder),
+    Int16(Int16Builder),
+    Int32(Int32Builder),
+    Int64(Int64Builder),
+    Float32(Float32Builder),
+    Float64(Float64Builder),
+    Binary(BinaryBuilder),
+    Utf8(StringBuilder),
+}
+
+impl PgColBuilder {
+    fn from_data_type(dt: &DataType, capacity: usize) -> Self {
+        match dt {
+            DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
+            DataType::Int16 => Self::Int16(Int16Builder::with_capacity(capacity)),
+            DataType::Int32 => Self::Int32(Int32Builder::with_capacity(capacity)),
+            DataType::Int64 => Self::Int64(Int64Builder::with_capacity(capacity)),
+            DataType::Float32 => Self::Float32(Float32Builder::with_capacity(capacity)),
+            DataType::Float64 => Self::Float64(Float64Builder::with_capacity(capacity)),
+            DataType::Binary => Self::Binary(BinaryBuilder::new()),
+            _ => Self::Utf8(StringBuilder::new()),
         }
-        DataType::Int16 => {
-            let mut b = Int16Builder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<i16> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode i16 col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
+    }
+
+    fn push_from_row(&mut self, row: &PgRow, col_idx: usize) -> Result<(), String> {
+        match self {
+            Self::Boolean(b) => b.append_option(
+                row.try_get::<_, Option<bool>>(col_idx)
+                    .map_err(|e| format!("read_batch decode bool col {col_idx}: {e}"))?,
+            ),
+            Self::Int16(b) => b.append_option(
+                row.try_get::<_, Option<i16>>(col_idx)
+                    .map_err(|e| format!("read_batch decode i16 col {col_idx}: {e}"))?,
+            ),
+            Self::Int32(b) => b.append_option(
+                row.try_get::<_, Option<i32>>(col_idx)
+                    .map_err(|e| format!("read_batch decode i32 col {col_idx}: {e}"))?,
+            ),
+            Self::Int64(b) => b.append_option(
+                row.try_get::<_, Option<i64>>(col_idx)
+                    .map_err(|e| format!("read_batch decode i64 col {col_idx}: {e}"))?,
+            ),
+            Self::Float32(b) => b.append_option(
+                row.try_get::<_, Option<f32>>(col_idx)
+                    .map_err(|e| format!("read_batch decode f32 col {col_idx}: {e}"))?,
+            ),
+            Self::Float64(b) => b.append_option(
+                row.try_get::<_, Option<f64>>(col_idx)
+                    .map_err(|e| format!("read_batch decode f64 col {col_idx}: {e}"))?,
+            ),
+            Self::Binary(b) => b.append_option(
+                row.try_get::<_, Option<&[u8]>>(col_idx)
+                    .map_err(|e| format!("read_batch decode bytea col {col_idx}: {e}"))?,
+            ),
+            Self::Utf8(b) => b.append_option(
+                row.try_get::<_, Option<&str>>(col_idx)
+                    .map_err(|e| format!("read_batch decode text col {col_idx}: {e}"))?,
+            ),
         }
-        DataType::Int32 => {
-            let mut b = Int32Builder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<i32> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode i32 col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Int64 => {
-            let mut b = Int64Builder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<i64> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode i64 col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Float32 => {
-            let mut b = Float32Builder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<f32> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode f32 col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Float64 => {
-            let mut b = Float64Builder::with_capacity(rows.len());
-            for row in rows {
-                let v: Option<f64> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode f64 col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        DataType::Binary => {
-            let mut b = BinaryBuilder::new();
-            for row in rows {
-                let v: Option<&[u8]> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode bytea col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
-        }
-        _ => {
-            let mut b = StringBuilder::new();
-            for row in rows {
-                let v: Option<&str> = row
-                    .try_get(col_idx)
-                    .map_err(|e| format!("read_batch decode text col {col_idx}: {e}"))?;
-                b.append_option(v);
-            }
-            Ok(Arc::new(b.finish()))
+        Ok(())
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Boolean(mut b) => Arc::new(b.finish()),
+            Self::Int16(mut b) => Arc::new(b.finish()),
+            Self::Int32(mut b) => Arc::new(b.finish()),
+            Self::Int64(mut b) => Arc::new(b.finish()),
+            Self::Float32(mut b) => Arc::new(b.finish()),
+            Self::Float64(mut b) => Arc::new(b.finish()),
+            Self::Binary(mut b) => Arc::new(b.finish()),
+            Self::Utf8(mut b) => Arc::new(b.finish()),
         }
     }
 }
@@ -517,88 +544,187 @@ unsafe extern "C" fn read_batch(
         }
     };
 
-    if conn.active_table.as_deref() != Some(table_name.as_str()) {
-        conn.active_table = Some(table_name.clone());
-        conn.active_offset = 0;
-    }
+    let need_start = conn
+        .active_stream
+        .as_ref()
+        .map_or(true, |s| s.table != table_name);
 
-    let schema = match fetch_schema(conn, &table_name) {
-        Ok(s) => s,
-        Err(e) => {
-            conn.set_error(e);
-            return -1;
-        }
-    };
-    if schema.fields().is_empty() {
-        let empty = RecordBatch::new_empty(schema);
-        if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
-            conn.set_error(e);
-            return -1;
-        }
-        return 0;
-    }
-
-    let select_list = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let q = quote_ident(f.name());
-            match f.data_type() {
-                DataType::Boolean
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::Float32
-                | DataType::Float64
-                | DataType::Binary => q,
-                _ => format!("{q}::text"),
+    if need_start {
+        let (schema, udt_names) = match fetch_schema_with_types(conn, &table_name) {
+            Ok(v) => v,
+            Err(e) => {
+                conn.set_error(e);
+                return -1;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let limit = batch_size.max(1) as i64;
-    let offset = conn.active_offset as i64;
-    let sql = format!(
-        "SELECT {select_list} FROM {} LIMIT $1 OFFSET $2",
-        qualified_table(&table_name)
-    );
-    let schema_for_batch = Arc::clone(&schema);
-
-    let res = conn.rt.block_on(async {
-        let rows = conn
-            .client
-            .query(&sql, &[&limit, &offset])
-            .await
-            .map_err(|e| format!("read_batch query failed: {e}"))?;
-        if rows.is_empty() {
-            return Ok(RecordBatch::new_empty(schema_for_batch));
+        };
+        if schema.fields().is_empty() {
+            let empty = RecordBatch::new_empty(schema);
+            if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
+                conn.set_error(e);
+                return -1;
+            }
+            return 0;
         }
-        let mut arrays = Vec::with_capacity(schema_for_batch.fields().len());
-        for (idx, field) in schema_for_batch.fields().iter().enumerate() {
-            arrays.push(build_column_array(&rows, idx, field.data_type())?);
-        }
-        RecordBatch::try_new(schema_for_batch, arrays)
-            .map_err(|e| format!("failed to build RecordBatch: {e}"))
-    });
 
-    match res {
-        Ok(batch) => {
-            if batch.num_rows() == 0 {
-                conn.active_table = None;
-                conn.active_offset = 0;
+        let select_list = schema
+            .fields()
+            .iter()
+            .zip(udt_names.iter())
+            .map(|(f, udt)| {
+                let q = quote_ident(f.name());
+                match f.data_type() {
+                    DataType::Boolean
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64
+                    | DataType::Binary => q,
+                    _ if is_pg_native_text_type(udt) => q,
+                    _ => format!("{q}::text"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let sql = match queries().and_then(|q| {
+            q.render(
+                "read_batch",
+                &[
+                    ("select_list", &select_list),
+                    ("table", &qualified_table(&table_name)),
+                ],
+            )
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                conn.set_error(e);
+                return -1;
+            }
+        };
+
+        let chunk_size = batch_size.max(1);
+        let (Some(rt), Some(client)) = (conn.rt.take(), conn.client.take()) else {
+            conn.set_error("postgres connection is unavailable".to_string());
+            return -1;
+        };
+
+        let (tx, rx) = mpsc::sync_channel::<Result<RecordBatch, String>>(2);
+        let schema_for_worker = Arc::clone(&schema);
+        let join = std::thread::spawn(move || {
+            let clean_eof = rt.block_on(async {
+                let stream = match client.query_raw(&sql, std::iter::empty::<&(dyn ToSql + Sync)>()).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("read_batch query failed: {e}")));
+                        return false;
+                    }
+                };
+                let mut stream = std::pin::pin!(stream);
+                let col_count = schema_for_worker.fields().len();
+                let make_builders = || -> Vec<PgColBuilder> {
+                    schema_for_worker
+                        .fields()
+                        .iter()
+                        .map(|f| PgColBuilder::from_data_type(f.data_type(), chunk_size))
+                        .collect()
+                };
+                let mut builders = make_builders();
+                let mut row_count = 0usize;
+
+                while let Some(item) = stream.next().await {
+                    let row = match item {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("read_batch stream failed: {e}")));
+                            return false;
+                        }
+                    };
+                    for idx in 0..col_count {
+                        if let Err(e) = builders[idx].push_from_row(&row, idx) {
+                            let _ = tx.send(Err(e));
+                            return false;
+                        }
+                    }
+                    row_count += 1;
+                    if row_count >= chunk_size {
+                        let full = std::mem::replace(&mut builders, make_builders());
+                        let arrays: Vec<ArrayRef> = full.into_iter().map(|b| b.finish()).collect();
+                        match RecordBatch::try_new(Arc::clone(&schema_for_worker), arrays) {
+                            Ok(batch) => {
+                                if tx.send(Ok(batch)).is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(format!("failed to build RecordBatch: {e}")));
+                                return false;
+                            }
+                        }
+                        row_count = 0;
+                    }
+                }
+                if row_count > 0 {
+                    let arrays: Vec<ArrayRef> = builders.into_iter().map(|b| b.finish()).collect();
+                    match RecordBatch::try_new(Arc::clone(&schema_for_worker), arrays) {
+                        Ok(batch) => {
+                            let _ = tx.send(Ok(batch));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("failed to build RecordBatch: {e}")));
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if clean_eof {
+                Some((rt, client))
             } else {
-                conn.active_offset += batch.num_rows();
+                None
             }
+        });
+
+        conn.active_stream = Some(ActivePgStream {
+            table: table_name.clone(),
+            rx,
+            join: Some(join),
+        });
+    }
+
+    let recv_res = conn
+        .active_stream
+        .as_ref()
+        .expect("active stream initialized")
+        .rx
+        .recv();
+
+    match recv_res {
+        Ok(Ok(batch)) => {
             if let Err(e) = export_record_batch(&batch, out_schema, out_array) {
                 conn.set_error(e);
                 return -1;
             }
             0
         }
-        Err(e) => {
+        Ok(Err(e)) => {
+            conn.finish_active_stream();
             conn.set_error(e);
             -1
+        }
+        Err(_) => {
+            conn.finish_active_stream();
+            let schema = conn
+                .cached_schemas
+                .get(&table_name)
+                .map(|(s, _)| Arc::clone(s))
+                .unwrap_or_else(|| Arc::new(Schema::empty()));
+            let empty = RecordBatch::new_empty(schema);
+            if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
+                conn.set_error(e);
+                return -1;
+            }
+            0
         }
     }
 }
@@ -636,25 +762,25 @@ fn ensure_table_inner(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let create_schema_sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema_name));
-    let create_table_sql = format!("CREATE TABLE IF NOT EXISTS {q_table} ({col_defs})");
+    let create_schema_sql = queries()?.render("ensure_schema", &[("schema", &quote_ident(schema_name))])?;
+    let create_table_sql = queries()?.render("ensure_table", &[("table", &q_table), ("col_defs", &col_defs)])?;
 
-    conn.rt.block_on(async {
+    let (rt, client) = conn.ensure_conn()?;
+    rt.block_on(async {
         if schema_name != "public" {
-            conn.client
+            client
                 .batch_execute(&create_schema_sql)
                 .await
                 .map_err(|e| format!("ensure_schema({schema_name}) failed: {e}"))?;
         }
-        conn.client
+        client
             .batch_execute(&create_table_sql)
             .await
             .map_err(|e| format!("ensure_table({table}) failed: {e}"))?;
         Ok::<(), String>(())
     })?;
 
-    conn.cached_schemas
-        .insert(table.to_string(), Arc::clone(schema));
+    conn.cached_schemas.remove(table);
     Ok(())
 }
 
@@ -762,11 +888,18 @@ fn write_batch_inner(
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let insert_sql = format!("INSERT INTO {q_table} ({col_list}) VALUES ({placeholders})");
+    let insert_sql = queries()?.render(
+        "insert_row",
+        &[
+            ("table", &q_table),
+            ("columns", &col_list),
+            ("placeholders", &placeholders),
+        ],
+    )?;
 
-    conn.rt.block_on(async {
-        let tx = conn
-            .client
+    let (rt, client) = conn.ensure_conn()?;
+    rt.block_on(async {
+        let tx = client
             .transaction()
             .await
             .map_err(|e| format!("postgres begin transaction failed: {e}"))?;
@@ -922,4 +1055,40 @@ static VTABLE: DriverVTable = DriverVTable {
 #[no_mangle]
 pub extern "C" fn elto_init() -> *const DriverVTable {
     &VTABLE
+}
+
+#[cfg(test)]
+mod tests {
+    use elto_abi::sql_loader::QueryBook;
+    use std::path::Path;
+
+    #[test]
+    fn sql_resource_has_required_queries() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let book = QueryBook::load_for_driver("elto_postgres", Some(dir))
+            .expect("elto_postgres.sql should load");
+        assert!(book.get("fetch_schema").is_ok());
+        assert!(book.get("list_tables").is_ok());
+        assert!(book.get("read_objects").is_ok());
+        assert!(book
+            .render("read_batch", &[("select_list", "id"), ("table", "public.t")])
+            .is_ok());
+        assert!(book.render("ensure_schema", &[("schema", "s")]).is_ok());
+        assert!(book
+            .render(
+                "ensure_table",
+                &[("table", "public.t"), ("col_defs", "id BIGINT")]
+            )
+            .is_ok());
+        assert!(book
+            .render(
+                "insert_row",
+                &[
+                    ("table", "public.t"),
+                    ("columns", "id"),
+                    ("placeholders", "$1")
+                ]
+            )
+            .is_ok());
+    }
 }

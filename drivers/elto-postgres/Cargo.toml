@@ -11,4 +11,5 @@ elto-abi = { path = "../../crates/elto-abi" }
 arrow-array = { version = "60", features = ["ffi"] }
 arrow-schema = { version = "60", features = ["ffi"] }
 tokio = { version = "1", features = ["rt", "net"] }
+futures-util = { version = "0.3", default-features = false }
 tokio-postgres = "0.7"

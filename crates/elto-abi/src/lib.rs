@@ -5,6 +5,8 @@ use arrow_array::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::{Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
+pub mod sql_loader;
+
 pub const OBJECTS_TABLE: &str = "__objects__";
 pub const OBJECT_COLUMNS: [&str; 10] = [
     "schema_name",

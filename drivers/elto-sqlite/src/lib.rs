@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread::JoinHandle;
 
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
@@ -17,13 +18,32 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use elto_abi::{
     c_str_to_str, export_record_batch, export_schema, import_record_batch, import_schema,
-    objects_schema, table_list_to_batch, DriverVTable, OBJECTS_TABLE,
+    objects_schema, sql_loader::{c_dir_to_pathbuf, QueryBook}, table_list_to_batch, DriverVTable, OBJECTS_TABLE,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 
 thread_local! {
     static LAST_CONNECT_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+static DRIVER_DIR: OnceLock<PathBuf> = OnceLock::new();
+static QUERIES: OnceLock<Result<QueryBook, String>> = OnceLock::new();
+
+#[no_mangle]
+pub unsafe extern "C" fn elto_set_driver_dir(dir: *const c_char) {
+    if let Some(path) = c_dir_to_pathbuf(dir) {
+        let _ = DRIVER_DIR.set(path);
+    }
+}
+
+fn queries() -> Result<&'static QueryBook, String> {
+    QUERIES
+        .get_or_init(|| {
+            QueryBook::load_for_driver("elto_sqlite", DRIVER_DIR.get().map(|p| p.as_path()))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
 }
 
 fn set_connect_error(msg: String) {
@@ -33,18 +53,47 @@ fn set_connect_error(msg: String) {
     });
 }
 
+struct ActiveSqliteStream {
+    table: String,
+    rx: mpsc::Receiver<Result<RecordBatch, String>>,
+    join: Option<JoinHandle<Option<Connection>>>,
+}
+
 struct SqliteConn {
-    db: Connection,
+    db: Option<Connection>,
     last_error: Option<CString>,
     cached_schemas: HashMap<String, SchemaRef>,
-    active_table: Option<String>,
-    active_offset: usize,
+    active_stream: Option<ActiveSqliteStream>,
 }
 
 impl SqliteConn {
     fn set_error(&mut self, msg: String) {
         let sanitized = msg.replace('\0', "");
         self.last_error = CString::new(sanitized).ok();
+    }
+
+    fn finish_active_stream(&mut self) {
+        if let Some(mut stream) = self.active_stream.take() {
+            drop(stream.rx);
+            if let Some(handle) = stream.join.take() {
+                if let Ok(Some(db)) = handle.join() {
+                    self.db = Some(db);
+                }
+            }
+        }
+    }
+
+    fn ensure_db(&mut self) -> Result<&mut Connection, String> {
+        self.finish_active_stream();
+        self.db
+            .as_mut()
+            .ok_or_else(|| "sqlite connection is unavailable after prior stream error".to_string())
+    }
+}
+
+impl Drop for SqliteConn {
+    fn drop(&mut self) {
+        self.finish_active_stream();
     }
 }
 
@@ -98,31 +147,34 @@ fn fetch_schema(conn: &mut SqliteConn, table: &str) -> Result<SchemaRef, String>
     if let Some(schema) = conn.cached_schemas.get(table) {
         return Ok(Arc::clone(schema));
     }
-    let sql = format!("PRAGMA table_info({})", quote_ident(table));
-    let mut stmt = conn
-        .db
-        .prepare(&sql)
-        .map_err(|e| format!("PRAGMA table_info failed for {table}: {e}"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(|e| format!("PRAGMA table_info query failed for {table}: {e}"))?;
+    let sql = queries()?.render("fetch_schema", &[("table", &quote_ident(table))])?;
+    let fields = {
+        let db = conn.ensure_db()?;
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|e| format!("PRAGMA table_info failed for {table}: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|e| format!("PRAGMA table_info query failed for {table}: {e}"))?;
 
-    let mut fields = Vec::new();
-    for r in rows {
-        let (name, decl_type, notnull) =
-            r.map_err(|e| format!("PRAGMA table_info decode failed: {e}"))?;
-        fields.push(Field::new(
-            name,
-            sqlite_type_to_arrow(&decl_type),
-            notnull == 0,
-        ));
-    }
+        let mut fields = Vec::new();
+        for r in rows {
+            let (name, decl_type, notnull) =
+                r.map_err(|e| format!("PRAGMA table_info decode failed: {e}"))?;
+            fields.push(Field::new(
+                name,
+                sqlite_type_to_arrow(&decl_type),
+                notnull == 0,
+            ));
+        }
+        fields
+    };
     let schema = Arc::new(Schema::new(fields));
     conn.cached_schemas
         .insert(table.to_string(), Arc::clone(&schema));
@@ -159,11 +211,10 @@ unsafe extern "C" fn connect_source(uri: *const c_char) -> *mut c_void {
         }
     };
     let conn = SqliteConn {
-        db,
+        db: Some(db),
         last_error: None,
         cached_schemas: HashMap::new(),
-        active_table: None,
-        active_offset: 0,
+        active_stream: None,
     };
     Box::into_raw(Box::new(conn)) as *mut c_void
 }
@@ -177,12 +228,16 @@ unsafe extern "C" fn list_tables(
         return -1;
     }
     let conn = &mut *(handle as *mut SqliteConn);
-    let sql = "SELECT name FROM sqlite_master \
-               WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '__objects__' \
-               ORDER BY name";
+    let sql = match queries().and_then(|q| q.get("list_tables")) {
+        Ok(s) => s,
+        Err(e) => {
+            conn.set_error(e);
+            return -1;
+        }
+    };
     let res = (|| -> Result<Vec<String>, String> {
-        let mut stmt = conn
-            .db
+        let db = conn.ensure_db()?;
+        let mut stmt = db
             .prepare(sql)
             .map_err(|e| format!("list_tables prepare failed: {e}"))?;
         let rows = stmt
@@ -224,17 +279,18 @@ unsafe extern "C" fn read_objects(
         return -1;
     }
     let conn = &mut *(handle as *mut SqliteConn);
-    let sql = "SELECT rowid, UPPER(type), name, COALESCE(sql, '') \
-               FROM sqlite_master \
-               WHERE type IN ('table', 'view', 'trigger') \
-                 AND name NOT LIKE 'sqlite_%' \
-                 AND name != '__objects__' \
-               ORDER BY type, name";
+    let sql = match queries().and_then(|q| q.get("read_objects")) {
+        Ok(s) => s,
+        Err(e) => {
+            conn.set_error(e);
+            return -1;
+        }
+    };
     let res = (|| -> Result<RecordBatch, String> {
+        let db = conn.ensure_db()?;
         let mut raw_items = Vec::new();
         {
-            let mut stmt = conn
-                .db
+            let mut stmt = db
                 .prepare(sql)
                 .map_err(|e| format!("read_objects prepare failed: {e}"))?;
             let rows = stmt
@@ -265,15 +321,14 @@ unsafe extern "C" fn read_objects(
 
         for (rowid, object_type, object_name, definition_sql) in raw_items {
             let (row_count, total, usage) = if object_type == "TABLE" {
-                let count_sql = format!("SELECT COUNT(*) FROM {}", quote_ident(&object_name));
-                let rc = conn
-                    .db
+                let count_sql = queries()?.render("count_table_rows", &[("table", &quote_ident(&object_name))])?;
+                let rc = db
                     .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
                     .ok()
                     .map(|c| c.to_string());
 
-                let (tot, usg) = match conn.db.query_row(
-                    "SELECT SUM(pgsize), SUM(pgsize - unused) FROM dbstat WHERE name = ?1",
+                let (tot, usg) = match db.query_row(
+                    queries()?.get("table_page_stats")?,
                     [&object_name],
                     |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
                 ) {
@@ -464,96 +519,150 @@ unsafe extern "C" fn read_batch(
         }
     };
 
-    if conn.active_table.as_deref() != Some(table_name.as_str()) {
-        conn.active_table = Some(table_name.clone());
-        conn.active_offset = 0;
-    }
+    let need_start = conn
+        .active_stream
+        .as_ref()
+        .map_or(true, |s| s.table != table_name);
 
-    let schema = match fetch_schema(conn, &table_name) {
-        Ok(s) => s,
-        Err(e) => {
-            conn.set_error(e);
-            return -1;
+    if need_start {
+        let schema = match fetch_schema(conn, &table_name) {
+            Ok(s) => s,
+            Err(e) => {
+                conn.set_error(e);
+                return -1;
+            }
+        };
+        if schema.fields().is_empty() {
+            let empty = RecordBatch::new_empty(schema);
+            if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
+                conn.set_error(e);
+                return -1;
+            }
+            return 0;
         }
-    };
-    if schema.fields().is_empty() {
-        let empty = RecordBatch::new_empty(schema);
-        if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
-            conn.set_error(e);
-            return -1;
-        }
-        return 0;
-    }
 
-    let select_list = schema
-        .fields()
-        .iter()
-        .map(|f| quote_ident(f.name()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let limit = batch_size.max(1) as i64;
-    let offset = conn.active_offset as i64;
-    let sql = format!(
-        "SELECT {select_list} FROM {} LIMIT ?1 OFFSET ?2",
-        quote_ident(&table_name)
-    );
-    let col_count = schema.fields().len();
-
-    let schema_for_batch = Arc::clone(&schema);
-    let res = (|| -> Result<RecordBatch, String> {
-        let mut stmt = conn
-            .db
-            .prepare(&sql)
-            .map_err(|e| format!("read_batch prepare failed: {e}"))?;
-        let mut rows = stmt
-            .query([limit, offset])
-            .map_err(|e| format!("read_batch query failed: {e}"))?;
-
-        let mut builders: Vec<SqliteColBuilder> = schema_for_batch
+        let select_list = schema
             .fields()
             .iter()
-            .map(|f| SqliteColBuilder::from_data_type(f.data_type()))
-            .collect();
-
-        let mut row_count = 0usize;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| format!("read_batch row step failed: {e}"))?
-        {
-            for idx in 0..col_count {
-                let val = row
-                    .get_ref(idx)
-                    .map_err(|e| format!("read_batch get_ref({idx}) failed: {e}"))?;
-                builders[idx].push_value(val);
+            .map(|f| quote_ident(f.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let q_table = quote_ident(&table_name);
+        let sql = match queries().and_then(|q| {
+            q.render(
+                "read_batch",
+                &[("select_list", &select_list), ("table", &q_table)],
+            )
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                conn.set_error(e);
+                return -1;
             }
-            row_count += 1;
-        }
+        };
 
-        if row_count == 0 {
-            return Ok(RecordBatch::new_empty(schema_for_batch));
-        }
-        let arrays: Vec<ArrayRef> = builders.into_iter().map(|b| b.finish()).collect();
-        RecordBatch::try_new(schema_for_batch, arrays)
-            .map_err(|e| format!("failed to build RecordBatch: {e}"))
-    })();
+        let chunk_size = batch_size.max(1);
+        let Some(db) = conn.db.take() else {
+            conn.set_error("sqlite connection is unavailable".to_string());
+            return -1;
+        };
+        let (tx, rx) = mpsc::sync_channel::<Result<RecordBatch, String>>(2);
+        let schema_for_worker = Arc::clone(&schema);
+        let join = std::thread::spawn(move || {
+            let col_count = schema_for_worker.fields().len();
+            let make_builders = || -> Vec<SqliteColBuilder> {
+                schema_for_worker
+                    .fields()
+                    .iter()
+                    .map(|f| SqliteColBuilder::from_data_type(f.data_type()))
+                    .collect()
+            };
+            let res = (|| -> Result<(), String> {
+                let mut stmt = db
+                    .prepare(&sql)
+                    .map_err(|e| format!("read_batch prepare failed: {e}"))?;
+                let mut rows = stmt
+                    .query([])
+                    .map_err(|e| format!("read_batch query failed: {e}"))?;
+                let mut builders = make_builders();
+                let mut row_count = 0usize;
 
-    match res {
-        Ok(batch) => {
-            if batch.num_rows() == 0 {
-                conn.active_table = None;
-                conn.active_offset = 0;
-            } else {
-                conn.active_offset += batch.num_rows();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("read_batch row step failed: {e}"))?
+                {
+                    for idx in 0..col_count {
+                        let val = row
+                            .get_ref(idx)
+                            .map_err(|e| format!("read_batch get_ref({idx}) failed: {e}"))?;
+                        builders[idx].push_value(val);
+                    }
+                    row_count += 1;
+                    if row_count >= chunk_size {
+                        let full = std::mem::replace(&mut builders, make_builders());
+                        let arrays: Vec<ArrayRef> = full.into_iter().map(|b| b.finish()).collect();
+                        let batch = RecordBatch::try_new(Arc::clone(&schema_for_worker), arrays)
+                            .map_err(|e| format!("failed to build RecordBatch: {e}"))?;
+                        if tx.send(Ok(batch)).is_err() {
+                            return Ok(());
+                        }
+                        row_count = 0;
+                    }
+                }
+                if row_count > 0 {
+                    let arrays: Vec<ArrayRef> = builders.into_iter().map(|b| b.finish()).collect();
+                    let batch = RecordBatch::try_new(Arc::clone(&schema_for_worker), arrays)
+                        .map_err(|e| format!("failed to build RecordBatch: {e}"))?;
+                    let _ = tx.send(Ok(batch));
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                let _ = tx.send(Err(e));
             }
+            Some(db)
+        });
+
+        conn.active_stream = Some(ActiveSqliteStream {
+            table: table_name.clone(),
+            rx,
+            join: Some(join),
+        });
+    }
+
+    let recv_res = conn
+        .active_stream
+        .as_ref()
+        .expect("active stream initialized")
+        .rx
+        .recv();
+
+    match recv_res {
+        Ok(Ok(batch)) => {
             if let Err(e) = export_record_batch(&batch, out_schema, out_array) {
                 conn.set_error(e);
                 return -1;
             }
             0
         }
-        Err(e) => {
+        Ok(Err(e)) => {
+            conn.finish_active_stream();
             conn.set_error(e);
             -1
+        }
+        Err(_) => {
+            conn.finish_active_stream();
+            let schema = conn
+                .cached_schemas
+                .get(&table_name)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(Schema::empty()));
+            let empty = RecordBatch::new_empty(schema);
+            if let Err(e) = export_record_batch(&empty, out_schema, out_array) {
+                conn.set_error(e);
+                return -1;
+            }
+            0
         }
     }
 }
@@ -598,11 +707,10 @@ unsafe extern "C" fn connect_target(uri: *const c_char) -> *mut c_void {
         }
     };
     let conn = SqliteConn {
-        db,
+        db: Some(db),
         last_error: None,
         cached_schemas: HashMap::new(),
-        active_table: None,
-        active_offset: 0,
+        active_stream: None,
     };
     Box::into_raw(Box::new(conn)) as *mut c_void
 }
@@ -623,12 +731,9 @@ fn ensure_table_inner(conn: &mut SqliteConn, table: &str, schema: &SchemaRef) ->
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "CREATE TABLE IF NOT EXISTS {} ({col_defs})",
-        quote_ident(table)
-    );
-    conn.db
-        .execute(&sql, [])
+    let sql = queries()?.render("ensure_table", &[("table", &quote_ident(table)), ("col_defs", &col_defs)])?;
+    let db = conn.ensure_db()?;
+    db.execute(&sql, [])
         .map_err(|e| format!("ensure_table({table}) failed: {e}"))?;
     conn.cached_schemas
         .insert(table.to_string(), Arc::clone(schema));
@@ -697,13 +802,17 @@ fn write_batch_inner(conn: &mut SqliteConn, table: &str, batch: &RecordBatch) ->
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let insert_sql = format!(
-        "INSERT INTO {} ({col_list}) VALUES ({placeholders})",
-        quote_ident(table)
-    );
+    let insert_sql = queries()?.render(
+        "insert_row",
+        &[
+            ("table", &quote_ident(table)),
+            ("columns", &col_list),
+            ("placeholders", &placeholders),
+        ],
+    )?;
 
-    let tx = conn
-        .db
+    let db = conn.ensure_db()?;
+    let tx = db
         .transaction()
         .map_err(|e| format!("sqlite begin transaction failed: {e}"))?;
     {
@@ -853,4 +962,24 @@ static VTABLE: DriverVTable = DriverVTable {
 #[no_mangle]
 pub extern "C" fn elto_init() -> *const DriverVTable {
     &VTABLE
+}
+
+#[cfg(test)]
+mod tests {
+    use elto_abi::sql_loader::QueryBook;
+    use std::path::Path;
+
+    #[test]
+    fn sql_resource_has_required_queries() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let book = QueryBook::load_for_driver("elto_sqlite", Some(dir)).expect("elto_sqlite.sql should load");
+        assert!(book.render("fetch_schema", &[("table", "\"t\"")]).is_ok());
+        assert!(book.get("list_tables").is_ok());
+        assert!(book.get("read_objects").is_ok());
+        assert!(book.render("count_table_rows", &[("table", "\"t\"")]).is_ok());
+        assert!(book.get("table_page_stats").is_ok());
+        assert!(book.render("read_batch", &[("select_list", "\"id\""), ("table", "\"t\"")]).is_ok());
+        assert!(book.render("ensure_table", &[("table", "\"t\""), ("col_defs", "\"id\" INTEGER")]).is_ok());
+        assert!(book.render("insert_row", &[("table", "\"t\""), ("columns", "\"id\""), ("placeholders", "?1")]).is_ok());
+    }
 }

@@ -33,6 +33,15 @@ impl LoadedDriver {
         unsafe {
             let library = Library::new(path_ref)
                 .with_context(|| format!("failed to load driver library {}", path_ref.display()))?;
+            if let Some(dir_str) = path_ref.parent().and_then(|d| d.to_str()) {
+                if let Ok(c_dir) = CString::new(dir_str) {
+                    if let Ok(set_dir) = library
+                        .get::<unsafe extern "C" fn(*const std::ffi::c_char)>(b"elto_set_driver_dir\0")
+                    {
+                        set_dir(c_dir.as_ptr());
+                    }
+                }
+            }
             let init: libloading::Symbol<DriverInitFn> = library
                 .get(b"elto_init\0")
                 .with_context(|| format!("missing elto_init symbol in {}", path_ref.display()))?;
